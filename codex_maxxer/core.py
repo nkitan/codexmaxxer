@@ -97,8 +97,8 @@ def run_loop(
     stop = {"flag": False}
 
     def _handler(_signum, _frame):
-        logger.info("Received shutdown signal; exiting.")
-        stop["flag"] = True
+        logger.info("Received shutdown signal; exiting immediately.")
+        raise SystemExit(0)
 
     signal.signal(signal.SIGINT, _handler)
     signal.signal(signal.SIGTERM, _handler)
