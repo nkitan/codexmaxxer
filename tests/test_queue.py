@@ -173,11 +173,18 @@ class DispatchTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.codex_home = self.tmp
 
-    def _job(self, name: str, prompts: list[str], path_exists: bool = True) -> qc.ProjectJob:
+    def _job(
+        self, name: str, prompts: list[str], path_exists: bool = True
+    ) -> qc.ProjectJob:
         p = Path(self.tmp) / name
         if path_exists:
             p.mkdir()
-        return qc.ProjectJob(name=name, path=str(p), priority=1, prompts=prompts)
+        return qc.ProjectJob(
+            name=name,
+            path=str(p),
+            priority=1,
+            prompts=[qc.PromptSpec(text=t) for t in prompts],
+        )
 
     def test_dry_run_does_not_call_codex(self) -> None:
         called = {"n": 0}
@@ -241,6 +248,55 @@ class DispatchTests(unittest.TestCase):
         res = d.dispatch_project(job, codex_home=self.codex_home)
         self.assertTrue(res.skipped)
         self.assertFalse(res.success)
+
+    def test_per_prompt_model_override(self) -> None:
+        seen: list[tuple[str, object]] = []
+
+        def fake(*, prompt, model, **kwargs):
+            seen.append((prompt, model))
+            return cr.CodexRunResult(
+                success=True, stdout="", stderr="", returncode=0,
+                duration_seconds=0.0, exhausted=False,
+            )
+
+        cr.run_codex_turn = fake  # type: ignore[assignment]
+        job = qc.ProjectJob(
+            name="p",
+            path=str(Path(self.tmp) / "p"),
+            priority=1,
+            model="gpt-5.4",
+            prompts=[
+                qc.PromptSpec(text="default model"),
+                qc.PromptSpec(text="mini model", model="gpt-5.4-mini"),
+            ],
+        )
+        Path(job.path).mkdir()
+        d.dispatch_project(job, codex_home=self.codex_home)
+        self.assertEqual(
+            seen, [("default model", "gpt-5.4"), ("mini model", "gpt-5.4-mini")]
+        )
+
+    def test_per_prompt_model_parsed_from_toml(self) -> None:
+        toml = """
+        [projects.x]
+        path = "/tmp/x"
+        priority = 1
+        prompts = [
+            "plain",
+            { prompt = "with model", model = "gpt-5.4-mini" },
+            { text = "with text key" },
+        ]
+        """
+        p = Path(self.tmp) / "per.toml"
+        p.write_text(toml)
+        cfg = qc.load_queue_config(p)
+        specs = cfg.projects[0].prompts
+        self.assertEqual(specs[0].text, "plain")
+        self.assertIsNone(specs[0].model)
+        self.assertEqual(specs[1].text, "with model")
+        self.assertEqual(specs[1].model, "gpt-5.4-mini")
+        self.assertEqual(specs[2].text, "with text key")
+        self.assertIsNone(specs[2].model)
 
 
 if __name__ == "__main__":

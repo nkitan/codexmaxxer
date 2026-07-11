@@ -27,7 +27,8 @@ goal_mode = true
 skills = ["customize-opencode"]
 prompts = [
     "Implement the dark mode feature end to end and verify it builds.",
-    "Write integration tests for the auth flow.",
+    # A single prompt can override the model on its own turn:
+    { prompt = "Write integration tests for the auth flow.", model = "gpt-5.4-mini" },
 ]
 
 # Medium priority.

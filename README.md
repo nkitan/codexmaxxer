@@ -115,10 +115,10 @@ path = "/srv/projects/webapp"
 priority = 100
 goal_mode = true           # enables Codex's --enable goals feature
 skills = ["customize-opencode"]
-prompts = [
-    "Implement the dark mode feature end to end.",
-    "Write integration tests for the auth flow.",
-]
+  prompts = [
+      "Implement the dark mode feature end to end.",
+      { prompt = "Write integration tests for the auth flow.", model = "gpt-5.4-mini" },
+  ]
 
 [projects.api]             # runs SECOND
 path = "/srv/projects/api"
@@ -150,6 +150,16 @@ codex-maxxer --queue-config ./codex-queue.example.toml
   retried on the next cycle; a project that succeeds is not re-run.
 - **Goal mode & skills.** `goal_mode = true` passes `--enable goals` to Codex;
   `skills` are injected as `@skill` mentions prepended to each prompt.
+- **Per-prompt model.** Any prompt may be a table with a `prompt` (or `text`)
+  field and an optional `model` override that wins over the project/`[defaults]`
+  model for just that turn:
+
+  ```toml
+  prompts = [
+      "Use the project default model.",
+      { prompt = "Use a cheaper model for this turn.", model = "gpt-5.4-mini" },
+  ]
+  ```
 - **Resume a session.** Set `resume = "last"` (or a specific session/thread
   UUID) on a project to continue an existing Codex session instead of starting
   a new one; the queued prompts are sent into that resumed session in order.

@@ -5,7 +5,9 @@ directory, a numeric ``priority`` (higher runs first), one or more ``prompts``
 to send to Codex sequentially, and optional ``goal_mode`` / ``skills`` toggles.
 An optional ``[defaults]`` table supplies values for any field a project omits.
 
-Example::
+Each prompt may be a plain string, or a table with a ``prompt`` (or ``text``)
+field and an optional ``model`` override that takes precedence over the
+project/``[defaults]`` model for that single turn::
 
     [defaults]
     model = "gpt-5.4"
@@ -19,7 +21,7 @@ Example::
     skills = ["customize-opencode"]
     prompts = [
         "Implement the dark mode feature end to end.",
-        "Add integration tests for the auth flow.",
+        { prompt = "Add integration tests for the auth flow.", model = "gpt-5.4-mini" },
     ]
 
     [projects.api]
@@ -41,13 +43,21 @@ from typing import Optional
 
 
 @dataclass
+class PromptSpec:
+    """A single prompt turn and an optional per-prompt model override."""
+
+    text: str
+    model: Optional[str] = None
+
+
+@dataclass
 class ProjectJob:
     """A single project to work on, with its prompts and Codex options."""
 
     name: str
     path: str
     priority: int = 0
-    prompts: list[str] = field(default_factory=list)
+    prompts: list[PromptSpec] = field(default_factory=list)
     goal_mode: bool = False
     skills: list[str] = field(default_factory=list)
     resume: Optional[str] = None
@@ -111,6 +121,40 @@ def _as_str_list(value: object, field_name: str, project: str) -> list[str]:
     return [str(v) for v in value]
 
 
+def _parse_prompt(entry: object, project: str, index: int) -> PromptSpec:
+    """Parse one ``prompts`` entry into a :class:`PromptSpec`.
+
+    Accepts either a bare string or a table with a ``prompt``/``text`` field and
+    an optional ``model`` override.
+    """
+    if isinstance(entry, str):
+        return PromptSpec(text=entry)
+    if isinstance(entry, dict):
+        text = entry.get("prompt", entry.get("text"))
+        if not isinstance(text, str) or not text:
+            raise ValueError(
+                f"project '{project}': prompts[{index}] requires a non-empty "
+                "'prompt' (or 'text') string"
+            )
+        model = entry.get("model")
+        if model is not None and not isinstance(model, str):
+            raise ValueError(
+                f"project '{project}': prompts[{index}] 'model' must be a string"
+            )
+        return PromptSpec(text=text, model=model)
+    raise ValueError(
+        f"project '{project}': prompts[{index}] must be a string or a table"
+    )
+
+
+def _as_prompt_list(value: object, project: str) -> list[PromptSpec]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"project '{project}': 'prompts' must be a list")
+    return [_parse_prompt(v, project, i) for i, v in enumerate(value)]
+
+
 def _as_bool(value: object, field_name: str, project: str, default: bool) -> bool:
     if value is None:
         return default
@@ -143,7 +187,7 @@ def _parse_project(name: str, raw: dict, defaults: dict) -> ProjectJob:
         name=name,
         path=_as_str(g("path", None), "path", name) or "",
         priority=_as_int(g("priority", 0), "priority", name, 0),
-        prompts=_as_str_list(g("prompts", []), "prompts", name),
+        prompts=_as_prompt_list(g("prompts", []), name),
         goal_mode=_as_bool(g("goal_mode", False), "goal_mode", name, False),
         skills=_as_str_list(g("skills", []), "skills", name),
         resume=_as_str(g("resume", None), "resume", name),

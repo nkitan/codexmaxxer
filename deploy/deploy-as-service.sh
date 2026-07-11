@@ -54,12 +54,14 @@ LOG_FILE="$PROJECT_DIR/codex-maxxer.log"
 
 # --- optional flags ---------------------------------------------------------
 BYPASS="--bypass-approvals"
+QUEUE_CONFIG=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --user)        SERVICE_USER="$2"; shift 2;;
     --project-dir) PROJECT_DIR="$2"; shift 2;;
     --codex-home)  CODEX_HOME_RESOLVED="$2"; shift 2;;
     --log-file)    LOG_FILE="$2"; shift 2;;
+    --queue-config) QUEUE_CONFIG="--queue-config $2"; shift 2;;
     --no-bypass)   BYPASS=""; shift;;
     -h|--help)
       grep '^#' "$0" | sed 's/^#\s\?//'
@@ -87,6 +89,7 @@ sed -e "s|__USER__|$SERVICE_USER|g" \
     -e "s|__CODEX_HOME__|$CODEX_HOME_RESOLVED|g" \
     -e "s|__LOG_FILE__|$LOG_FILE|g" \
     -e "s|__BYPASS__|$BYPASS|g" \
+    -e "s|__QUEUE_CONFIG__|$QUEUE_CONFIG|g" \
     "$TEMPLATE" > "$TMP_UNIT"
 
 echo "Deploying with:"
@@ -97,6 +100,7 @@ echo "  codex bin   : $CODEX_BIN_DIR"
 echo "  codex home  : $CODEX_HOME_RESOLVED"
 echo "  log file    : $LOG_FILE"
 echo "  bypass-approvals: ${BYPASS:-no}"
+echo "  queue-config: ${QUEUE_CONFIG:-none}"
 
 sudo cp "$TMP_UNIT" "$UNIT_PATH"
 rm -f "$TMP_UNIT"

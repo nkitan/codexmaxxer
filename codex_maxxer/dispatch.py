@@ -79,11 +79,13 @@ def dispatch_project(
     total_attempts = 0
     project_failed = False
 
-    for prompt in job.prompts:
+    for ps in job.prompts:
+        text = ps.text
+        model = ps.model or job.model
         if dry_run:
-            logger.info("[dry-run] would run codex in %s: %s", job.cwd, prompt[:120])
+            logger.info("[dry-run] would run codex in %s: %s", job.cwd, text[:120])
             prompt_results.append(
-                PromptResult(prompt=prompt, success=True, duration_seconds=0.0, dry_run=True)
+                PromptResult(prompt=text, success=True, duration_seconds=0.0, dry_run=True)
             )
             continue
 
@@ -93,10 +95,10 @@ def dispatch_project(
             total_attempts += 1
             try:
                 res = cr.run_codex_turn(
-                    prompt=prompt,
+                    prompt=text,
                     cwd=job.cwd,
                     codex_home=codex_home,
-                    model=job.model,
+                    model=model,
                     timeout=job.timeout_seconds,
                     bypass_approvals=job.bypass_approvals,
                     goal_mode=job.goal_mode,
@@ -121,7 +123,7 @@ def dispatch_project(
                     )
                     prompt_results.append(
                         PromptResult(
-                            prompt=prompt,
+                            prompt=text,
                             success=True,
                             duration_seconds=res.duration_seconds,
                             attempt=attempt,
@@ -142,7 +144,7 @@ def dispatch_project(
             project_failed = True
             prompt_results.append(
                 PromptResult(
-                    prompt=prompt,
+                    prompt=text,
                     success=False,
                     duration_seconds=0.0,
                     attempt=total_attempts,

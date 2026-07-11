@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 User=__USER__
 WorkingDirectory=__WORKING_DIR__
-ExecStart=__PYTHON__ -m codex_maxxer __BYPASS__
+ExecStart=__PYTHON__ -m codex_maxxer __BYPASS__ __QUEUE_CONFIG__
 Environment=PATH=__CODEX_BIN_DIR__:/usr/local/bin:/usr/bin:/bin
 Environment=CODEX_HOME=__CODEX_HOME__
 # Log to a file (independent of journald, which may be set to Storage=none)
