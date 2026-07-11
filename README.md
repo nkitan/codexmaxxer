@@ -85,11 +85,97 @@ codex-maxxer --codex-home ~/.config/codex --ping-model gpt-5.4-mini
 | `--max-cycles` | Stop after this many pings (default: run forever). |
 | `--dry-run` | Do everything except actually send the ping. |
 | `--bypass-approvals` | Pass `--dangerously-bypass-approvals-and-sandbox` to the ping (for unattended runs). |
+| `--queue-config <file>` | TOML file of projects/prompts to run after each successful ping. |
+| `--validate-queue` | Validate the queue config and print the resolved plan, then exit. |
+| `--run-queue-once` | Run the queued projects once, immediately, then exit. |
 | `-v`, `--verbose` | Enable debug logging. |
 
 > **Note on `--bypass-approvals`:** it disables Codex's approval/sandbox prompts
 > so the tool can run unattended. Only use it where you fully trust the prompt —
 > by design the ping prompt is fixed and trivial.
+
+## Queued multi-project prompts
+
+`codex-maxxer` can also drive real work for you. After it has **confirmed that
+the usage window reset** (by reading the local logs) **and** received a
+**successful `pong`**, it releases a queue of prompts to Codex — one project at
+a time, in priority order, with each prompt sent as its own Codex turn.
+
+Define the queue in a simple TOML file (see
+[`codex-queue.example.toml`](./codex-queue.example.toml)):
+
+```toml
+[defaults]
+model = "gpt-5.4"
+bypass_approvals = true
+timeout_seconds = 1800
+
+[projects.webapp]          # runs FIRST (highest priority)
+path = "/srv/projects/webapp"
+priority = 100
+goal_mode = true           # enables Codex's --enable goals feature
+skills = ["customize-opencode"]
+prompts = [
+    "Implement the dark mode feature end to end.",
+    "Write integration tests for the auth flow.",
+]
+
+[projects.api]             # runs SECOND
+path = "/srv/projects/api"
+priority = 50
+# Continue an existing session instead of starting fresh: "last" resumes the
+# newest session recorded in this project directory; a session/thread UUID
+# targets one specific conversation.
+resume = "last"
+prompts = ["Fix the pagination bug in the list endpoint."]
+```
+
+Then point the maxxer at it:
+
+```bash
+codex-maxxer --queue-config ./codex-queue.example.toml
+```
+
+### How it behaves
+
+- **Priority order only.** Projects are sorted by `priority` (descending);
+  ties are broken by name for determinism. Lower-priority work never starts
+  until higher-priority projects have been attempted.
+- **Gated on a real reset + pong.** Jobs are dispatched *only* when the window
+  has actually reset **and** the ping returned successfully (not still
+  `limit reached`). If the ping reports the window is still exhausted, the
+  queue is skipped for that cycle.
+- **One cycle per reset.** Completion is tracked per reset epoch, so each
+  project runs at most once per fresh 5‑hour window. Projects that fail are
+  retried on the next cycle; a project that succeeds is not re-run.
+- **Goal mode & skills.** `goal_mode = true` passes `--enable goals` to Codex;
+  `skills` are injected as `@skill` mentions prepended to each prompt.
+- **Resume a session.** Set `resume = "last"` (or a specific session/thread
+  UUID) on a project to continue an existing Codex session instead of starting
+  a new one; the queued prompts are sent into that resumed session in order.
+- **Robust by default.** A failure in one project (or one prompt) never aborts
+  the queue — the next project is attempted. Per-prompt `max_retries` controls
+  automatic retries; every invocation is wrapped so crashes are reported as a
+  failed result rather than killing the loop.
+
+### Queue commands
+
+| Flag | Description |
+| --- | --- |
+| `--queue-config <file>` | Enable the queue; run it after each successful ping. |
+| `--validate-queue` | Parse the config, print the resolved run order, and exit (no Codex calls). |
+| `--run-queue-once` | Run all runnable projects exactly once, immediately, then exit. |
+| `--dry-run` | With any of the above, exercise the logic without invoking Codex. |
+
+Example:
+
+```bash
+# Preview the resolved plan (priority order, runnable checks)
+codex-maxxer --queue-config ./codex-queue.example.toml --validate-queue
+
+# Run the queue once, right now, without waiting for a reset
+codex-maxxer --queue-config ./codex-queue.example.toml --run-queue-once
+```
 
 ## State
 
@@ -118,7 +204,10 @@ codex_maxxer/
     __main__.py     # CLI entrypoint / argument parsing
     core.py         # scheduling loop (learn → aim → ping → repeat)
     rate_limit.py   # read window status from the local Codex logs DB
-    ping.py         # send the single minimal Codex turn
+    ping.py         # send the single minimal "pong" turn
+    codex_run.py    # low-level, reusable codex exec runner (shared by ping + jobs)
+    queue_config.py # parse/validate the TOML project-prompt queue
+    dispatch.py     # priority-ordered, fault-tolerant job runner
 deploy/             # systemd unit, logrotate, and deploy helper
 ```
 

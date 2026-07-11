@@ -1,0 +1,51 @@
+# Example codex-maxxer queue configuration.
+#
+# Place this file anywhere and point codex-maxxer at it with:
+#     codex-maxxer --queue-config /path/to/codex-queue.toml
+#
+# Behaviour:
+#   * Projects run in priority order (higher number = sooner), ties by name.
+#   * The whole queue is released ONLY after a usage-window reset is confirmed
+#     AND the "pong" ping succeeds.
+#   * Each prompt is sent to Codex as its own turn, sequentially, inside the
+#     project's working directory.
+#   * [defaults] values are inherited by any project that does not override them.
+
+[defaults]
+model = "gpt-5.4"
+bypass_approvals = true
+timeout_seconds = 1800
+max_retries = 1
+# sandbox: read-only | workspace-write | danger-full-access
+sandbox = "workspace-write"
+
+# Highest priority: ship the web app work first.
+[projects.webapp]
+path = "/srv/projects/webapp"
+priority = 100
+goal_mode = true
+skills = ["customize-opencode"]
+prompts = [
+    "Implement the dark mode feature end to end and verify it builds.",
+    "Write integration tests for the auth flow.",
+]
+
+# Medium priority.
+[projects.api]
+path = "/srv/projects/api"
+priority = 50
+# Resume the most recent Codex session recorded in this project's directory and
+# continue working on it with the prompts below. Use a specific session/thread
+# UUID instead of "last" to target an exact conversation.
+resume = "last"
+prompts = [
+    "Fix the pagination bug in the list endpoint.",
+]
+
+# Lowest priority; inherits all defaults.
+[projects.docs]
+path = "/srv/projects/docs"
+priority = 10
+prompts = [
+    "Update the README with the new env vars.",
+]

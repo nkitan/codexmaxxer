@@ -8,6 +8,8 @@ import logging
 import os
 import sys
 
+from . import dispatch as dispatch_mod
+from . import queue_config as qcfg
 from . import rate_limit as rl_mod
 from .core import run_loop
 
@@ -64,6 +66,22 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable debug logging.",
     )
+    # --- Queued multi-project prompts -------------------------------------
+    p.add_argument(
+        "--queue-config",
+        default=None,
+        help="TOML file declaring projects/prompts to run after each successful ping.",
+    )
+    p.add_argument(
+        "--run-queue-once",
+        action="store_true",
+        help="Run the queued projects exactly once (immediately) and exit. Requires --queue-config.",
+    )
+    p.add_argument(
+        "--validate-queue",
+        action="store_true",
+        help="Validate the --queue-config file and print the resolved plan, then exit.",
+    )
     return p
 
 
@@ -88,6 +106,41 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(status.to_dict(), indent=2))
         return 0
 
+    if args.validate_queue or args.run_queue_once:
+        if not args.queue_config:
+            print("--queue-config is required for --validate-queue / --run-queue-once", file=sys.stderr)
+            return 2
+        try:
+            cfg = qcfg.load_queue_config(args.queue_config)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"Queue config error: {exc}", file=sys.stderr)
+            return 1
+
+        plan = [
+            {
+                "name": p.name,
+                "priority": p.priority,
+                "path": p.path,
+                "runnable": p.is_runnable()[0],
+                "skip_reason": p.is_runnable()[1],
+                "prompts": len(p.prompts),
+                "goal_mode": p.goal_mode,
+                "skills": p.skills,
+                "model": p.model,
+            }
+            for p in cfg.projects
+        ]
+        print(json.dumps({"project_count": len(cfg.projects), "order": plan}, indent=2))
+        if args.validate_queue:
+            return 0
+
+        # --run-queue-once: dispatch every runnable project immediately.
+        results = dispatch_mod.run_queue(
+            cfg.runnable, codex_home=args.codex_home, dry_run=args.dry_run
+        )
+        print(dispatch_mod.summarize(results))
+        return 0 if all(r.success for r in results if not r.skipped) else 1
+
     if args.once:
         run_loop(
             codex_home=args.codex_home,
@@ -96,6 +149,7 @@ def main(argv: list[str] | None = None) -> int:
             max_cycles=1,
             dry_run=args.dry_run,
             bypass_approvals=args.bypass_approvals,
+            queue_config_path=args.queue_config,
         )
         return 0
 
@@ -106,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
         max_cycles=args.max_cycles,
         dry_run=args.dry_run,
         bypass_approvals=args.bypass_approvals,
+        queue_config_path=args.queue_config,
     )
     return 0
 

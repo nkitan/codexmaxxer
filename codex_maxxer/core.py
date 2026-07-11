@@ -23,12 +23,13 @@ import logging
 import os
 import signal
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Optional
 
+from . import dispatch as dispatch_mod
 from . import ping as ping_mod
+from . import queue_config as qcfg
 from . import rate_limit as rl_mod
 
 logger = logging.getLogger("codex_maxxer.core")
@@ -103,6 +104,77 @@ def _bootstrap_and_learn(
     return None
 
 
+def _dispatch_queued_jobs(
+    state: dict,
+    state_path: Path,
+    *,
+    queue_config_path: str,
+    codex_home: str,
+    dry_run: bool,
+    cycle_key: int,
+) -> None:
+    """Release queued project prompts after a confirmed window reset.
+
+    Projects are run in priority order. Completion is tracked per *reset cycle*
+    (keyed by the reset epoch we pinged) so that a project is only dispatched
+    once per fresh window; failed projects are retried on the next cycle.
+    In ``dry_run`` mode the queue is exercised but completion is never persisted.
+    """
+    try:
+        cfg = qcfg.load_queue_config(queue_config_path)
+    except (FileNotFoundError, ValueError) as exc:
+        logger.error("Queue config error; skipping dispatch: %s", exc)
+        return
+
+    runnable = cfg.runnable
+    if not runnable:
+        logger.info("Queue config loaded but no runnable projects (check paths/prompts).")
+        return
+
+    qstate = state.setdefault("queue", {})
+    if qstate.get("cycle_key") != cycle_key:
+        qstate["cycle_key"] = cycle_key
+        qstate["completed"] = []
+        logger.info("New reset cycle %s: clearing completed-projects tracker.", cycle_key)
+
+    completed = set(qstate.get("completed", []))
+    to_run = [p for p in runnable if p.name not in completed]
+
+    if not to_run:
+        logger.info(
+            "All %d queued project(s) already completed for this cycle; nothing to do.",
+            len(runnable),
+        )
+        return
+
+    logger.info(
+        "Dispatching %d queued project(s) in priority order (dry_run=%s).",
+        len(to_run),
+        dry_run,
+    )
+    results = dispatch_mod.run_queue(
+        to_run, codex_home=codex_home, dry_run=dry_run
+    )
+
+    for r in results:
+        if r.success and not r.skipped:
+            completed.add(r.name)
+
+    summary = dispatch_mod.summarize(results)
+    logger.info(summary)
+
+    if dry_run:
+        return
+
+    qstate["completed"] = sorted(completed)
+    qstate["last_dispatch"] = {
+        "cycle_key": cycle_key,
+        "at": int(time.time()),
+        "summary": summary,
+    }
+    _save_state(state_path, state)
+
+
 def run_loop(
     codex_home: str = rl_mod.CODEX_HOME,
     ping_model: Optional[str] = None,
@@ -110,6 +182,7 @@ def run_loop(
     max_cycles: Optional[int] = None,
     dry_run: bool = False,
     bypass_approvals: bool = False,
+    queue_config_path: Optional[str] = None,
 ) -> None:
     state_dir = state_dir or os.getcwd()
     state_path = Path(state_dir) / STATE_FILE_NAME
@@ -179,13 +252,33 @@ def run_loop(
             if dry_run:
                 logger.info("[dry-run] would send ping now; skipping actual request.")
                 new_status = status
+                ping_success = True
             else:
-                ping_mod.send_ping(
+                ping_result = ping_mod.send_ping(
                     model=ping_model,
                     codex_home=codex_home,
                     bypass_approvals=bypass_approvals,
                 )
                 new_status = rl_mod.get_primary_status(codex_home) or status
+                ping_success = ping_result.success and not ping_result.still_exhausted
+                if not ping_success:
+                    logger.warning(
+                        "Ping did not confirm a fresh window (still exhausted or errored); "
+                        "skipping queued jobs this cycle."
+                    )
+
+            # Only after we have *confirmed* the limit reset and received a
+            # successful pong do we release the queued prompts to Codex.
+            if ping_success and queue_config_path:
+                _dispatch_queued_jobs(
+                    state,
+                    state_path,
+                    queue_config_path=queue_config_path,
+                    codex_home=codex_home,
+                    dry_run=dry_run,
+                    cycle_key=int(target),
+                )
+
             state["last_ping_at"] = int(now)
             state["last_reset_at"] = int(new_status.reset_at)
             state["next_target_at"] = int(new_status.reset_at)
