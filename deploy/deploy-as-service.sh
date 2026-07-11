@@ -47,6 +47,11 @@ else
   CODEX_HOME_RESOLVED="${USER_HOME}/.config/codex"
 fi
 
+# --- log file ---------------------------------------------------------------
+# Written by the service itself (via StandardOutput=append:), so it works even
+# when journald is configured with Storage=none.
+LOG_FILE="$PROJECT_DIR/codex-maxxer.log"
+
 # --- optional flags ---------------------------------------------------------
 BYPASS="--bypass-approvals"
 while [[ $# -gt 0 ]]; do
@@ -54,6 +59,7 @@ while [[ $# -gt 0 ]]; do
     --user)        SERVICE_USER="$2"; shift 2;;
     --project-dir) PROJECT_DIR="$2"; shift 2;;
     --codex-home)  CODEX_HOME_RESOLVED="$2"; shift 2;;
+    --log-file)    LOG_FILE="$2"; shift 2;;
     --no-bypass)   BYPASS=""; shift;;
     -h|--help)
       grep '^#' "$0" | sed 's/^#\s\?//'
@@ -79,6 +85,7 @@ sed -e "s|__USER__|$SERVICE_USER|g" \
     -e "s|__PYTHON__|$PYTHON_BIN|g" \
     -e "s|__CODEX_BIN_DIR__|$CODEX_BIN_DIR|g" \
     -e "s|__CODEX_HOME__|$CODEX_HOME_RESOLVED|g" \
+    -e "s|__LOG_FILE__|$LOG_FILE|g" \
     -e "s|__BYPASS__|$BYPASS|g" \
     "$TEMPLATE" > "$TMP_UNIT"
 
@@ -88,6 +95,7 @@ echo "  project     : $PROJECT_DIR"
 echo "  python      : $PYTHON_BIN"
 echo "  codex bin   : $CODEX_BIN_DIR"
 echo "  codex home  : $CODEX_HOME_RESOLVED"
+echo "  log file    : $LOG_FILE"
 echo "  bypass-approvals: ${BYPASS:-no}"
 
 sudo cp "$TMP_UNIT" "$UNIT_PATH"
@@ -98,4 +106,4 @@ sudo systemctl enable --now codex-maxxer
 
 echo
 echo "Service enabled and started. Follow logs with:"
-echo "  journalctl -u codex-maxxer -f"
+echo "  tail -f $LOG_FILE"
