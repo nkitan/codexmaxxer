@@ -1,0 +1,20 @@
+[Unit]
+Description=Codex token-maxxer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__WORKING_DIR__
+ExecStart=__PYTHON__ -m codex_maxxer __BYPASS__
+Environment=PATH=__CODEX_BIN_DIR__:/usr/local/bin:/usr/bin:/bin
+Environment=CODEX_HOME=__CODEX_HOME__
+Restart=always
+RestartSec=30
+# Protect the 4G SBC: cap the long-lived process + transient codex/node spike
+MemoryMax=512M
+CPUWeight=20
+
+[Install]
+WantedBy=multi-user.target
