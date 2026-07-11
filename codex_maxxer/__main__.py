@@ -116,20 +116,31 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Queue config error: {exc}", file=sys.stderr)
             return 1
 
-        plan = [
-            {
-                "name": p.name,
-                "priority": p.priority,
-                "path": p.path,
-                "runnable": p.is_runnable()[0],
-                "skip_reason": p.is_runnable()[1],
-                "prompts": len(p.prompts),
-                "goal_mode": p.goal_mode,
-                "skills": p.skills,
-                "model": p.model,
-            }
-            for p in cfg.projects
-        ]
+        plan = []
+        for p in cfg.projects:
+            resolved_prompts = [
+                {
+                    "text": ps.text,
+                    "model": ps.model or p.model,
+                    "skills": ps.skills if ps.skills is not None else p.skills,
+                    "goal_mode": ps.goal_mode if ps.goal_mode is not None else p.goal_mode,
+                }
+                for ps in p.prompts
+            ]
+            plan.append(
+                {
+                    "name": p.name,
+                    "priority": p.priority,
+                    "path": p.path,
+                    "runnable": p.is_runnable()[0],
+                    "skip_reason": p.is_runnable()[1],
+                    "prompts": len(p.prompts),
+                    "goal_mode": p.goal_mode,
+                    "skills": p.skills,
+                    "model": p.model,
+                    "prompt_details": resolved_prompts,
+                }
+            )
         print(json.dumps({"project_count": len(cfg.projects), "order": plan}, indent=2))
         if args.validate_queue:
             return 0
