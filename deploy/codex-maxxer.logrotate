@@ -1,0 +1,12 @@
+__LOG_FILE__ {
+    # Keep the log small: rotate once it reaches 1 MB, keep 3 compressed copies.
+    size 1M
+    rotate 3
+    missingok
+    notifempty
+    compress
+    delaycompress
+    # systemd holds the file open via StandardOutput=append:, so copy+truncate
+    # instead of move (which would leave systemd writing to a renamed/dead file).
+    copytruncate
+}

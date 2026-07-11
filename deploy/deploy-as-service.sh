@@ -101,6 +101,16 @@ echo "  bypass-approvals: ${BYPASS:-no}"
 sudo cp "$TMP_UNIT" "$UNIT_PATH"
 rm -f "$TMP_UNIT"
 
+# --- install logrotate config (keeps the log small on the SBC) ---------------
+LOGROTATE_TEMPLATE="$SCRIPT_DIR/codex-maxxer.logrotate"
+LOGROTATE_PATH="/etc/logrotate.d/codex-maxxer"
+if [[ -f "$LOGROTATE_TEMPLATE" ]]; then
+  TMP_ROTATE="$(mktemp)"
+  sed -e "s|__LOG_FILE__|$LOG_FILE|g" "$LOGROTATE_TEMPLATE" > "$TMP_ROTATE"
+  sudo cp "$TMP_ROTATE" "$LOGROTATE_PATH"
+  rm -f "$TMP_ROTATE"
+fi
+
 sudo systemctl daemon-reload
 sudo systemctl enable --now codex-maxxer
 
