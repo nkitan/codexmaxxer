@@ -111,6 +111,11 @@ def send_ping(
             success,
             exhausted,
         )
+        if not success:
+            if stderr.strip():
+                logger.warning("Ping stderr:\n%s", stderr.strip())
+            if stdout.strip():
+                logger.warning("Ping stdout:\n%s", stdout.strip())
         return PingResult(
             success=success,
             stdout=stdout,
