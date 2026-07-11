@@ -1,0 +1,20 @@
+[project]
+name = "codexmaxxer"
+version = "0.1.0"
+description = "Keep a fresh Codex 5-hour usage window by pinging exactly at reset."
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = []
+
+[project.scripts]
+codex-maxxer = "codex_maxxer.__main__:main"
+
+[tool.uv]
+package = true
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["codex_maxxer"]

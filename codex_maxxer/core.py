@@ -1,0 +1,170 @@
+"""Scheduler core for the Codex token-maxxer.
+
+Strategy (token-minimal):
+  1. Learn the current state by reading the LOCAL logs DB (costs 0 tokens).
+     The 5-hour window is ``rate_limits.primary``; we care about
+     ``limit_reached`` and ``reset_at``.
+  2. Aim the next ping at ``reset_at`` -- the moment the window resets. When the
+     window is exhausted it cannot slide, so ``reset_at`` is stable; when it is
+     not exhausted the window may slide as the user works, and we simply follow
+     the latest ``reset_at`` (re-read for free, never by pinging Codex).
+  3. When the clock reaches ``reset_at``, send ONE minimal ping. That single
+     message (re)starts the rolling 5-hour timer -- exactly the desired effect.
+  4. Re-read the log (free) to learn the new ``reset_at`` and repeat.
+
+We never poll Codex with requests just to "check" the limit; every monitoring
+read is a local SQLite query.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import signal
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Optional
+
+from . import ping as ping_mod
+from . import rate_limit as rl_mod
+
+logger = logging.getLogger("codex_maxxer.core")
+
+STATE_FILE_NAME = "state.json"
+SLEEP_CHUNK_SECONDS = 60
+HEARTBEAT_SECONDS = 30 * 60
+
+
+class _Stop:
+    pass
+
+
+_STOP = _Stop()
+
+
+def _load_state(state_path: Path) -> dict:
+    if state_path.exists():
+        try:
+            return json.loads(state_path.read_text())
+        except json.JSONDecodeError:
+            logger.warning("Corrupt state file %s; starting fresh", state_path)
+    return {}
+
+
+def _save_state(state_path: Path, state: dict) -> None:
+    tmp = state_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
+    tmp.replace(state_path)
+
+
+def describe_status(status: rl_mod.WindowStatus) -> str:
+    usage = status.reported_usage
+    when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(status.reset_at))
+    state = "EXHAUSTED" if status.exhausted else "active"
+    return (
+        f"plan={status.plan_type} state={state} "
+        f"usage={usage}% reset_at={when} "
+        f"(in {int(status.resets_in_seconds)}s, window={status.window_minutes}min)"
+    )
+
+
+def _bootstrap_and_learn(codex_home: str, ping_model: Optional[str]) -> Optional[rl_mod.WindowStatus]:
+    """No local record exists yet: send one ping to generate a log entry."""
+    logger.info("No local rate-limit record found; sending bootstrap ping to learn reset time.")
+    ping_mod.send_ping(
+        model=ping_model, codex_home=codex_home, bypass_approvals=bypass_approvals
+    )
+    return rl_mod.get_primary_status(codex_home)
+
+
+def run_loop(
+    codex_home: str = rl_mod.CODEX_HOME,
+    ping_model: Optional[str] = None,
+    state_dir: Optional[str] = None,
+    max_cycles: Optional[int] = None,
+    dry_run: bool = False,
+    bypass_approvals: bool = False,
+) -> None:
+    state_dir = state_dir or os.getcwd()
+    state_path = Path(state_dir) / STATE_FILE_NAME
+    state = _load_state(state_path)
+
+    stop = {"flag": False}
+
+    def _handler(_signum, _frame):
+        logger.info("Received shutdown signal; exiting.")
+        stop["flag"] = True
+
+    signal.signal(signal.SIGINT, _handler)
+    signal.signal(signal.SIGTERM, _handler)
+
+    cycles = 0
+    last_heartbeat = time.time()
+    last_target: Optional[int] = None
+
+    logger.info("Codex token-maxxer started (codex_home=%s, dry_run=%s)", codex_home, dry_run)
+
+    while not stop["flag"]:
+        if max_cycles is not None and cycles >= max_cycles:
+            logger.info("Reached max_cycles=%s; stopping.", max_cycles)
+            break
+
+        status = rl_mod.get_primary_status(codex_home)
+        if status is None:
+            status = _bootstrap_and_learn(codex_home, ping_model)
+        if status is None:
+            logger.warning("Still cannot determine rate-limit state; retrying in 5 min.")
+            _sleep_until(time.time() + 5 * 60, stop)
+            continue
+
+        target = int(status.reset_at)
+
+        if last_target != target:
+            last_target = target
+            logger.info("Target reset time: %s", describe_status(status))
+
+        now = time.time()
+        if target <= now:
+            # Window has reset (or the recorded reset is already past): ping now.
+            logger.info("Reset time reached -> sending ping to (re)start the 5h window.")
+            if dry_run:
+                logger.info("[dry-run] would send ping now; skipping actual request.")
+                new_status = status
+            else:
+                ping_mod.send_ping(
+                    model=ping_model,
+                    codex_home=codex_home,
+                    bypass_approvals=bypass_approvals,
+                )
+                new_status = rl_mod.get_primary_status(codex_home) or status
+            state["last_ping_at"] = int(now)
+            state["last_reset_at"] = int(new_status.reset_at)
+            state["next_target_at"] = int(new_status.reset_at)
+            state["cycle_count"] = state.get("cycle_count", 0) + 1
+            state["last_status"] = new_status.to_dict()
+            _save_state(state_path, state)
+            cycles += 1
+            last_target = None  # force re-log after re-anchor
+            # Small pause so we don't instantly re-ping if reset_at is still past.
+            _sleep_until(time.time() + SLEEP_CHUNK_SECONDS, stop)
+            continue
+
+        # Wait for the target, re-reading the (free) local log each chunk so a
+        # user-driven sliding window is followed without ever pinging to check.
+        wake_at = min(target, now + SLEEP_CHUNK_SECONDS)
+        _sleep_until(wake_at, stop)
+        if time.time() - last_heartbeat >= HEARTBEAT_SECONDS:
+            logger.info("Heartbeat: %s", describe_status(status))
+            last_heartbeat = time.time()
+
+    logger.info("Codex token-maxxer stopped.")
+
+
+def _sleep_until(wake_at: float, stop: dict) -> None:
+    """Sleep until ``wake_at`` (seconds), waking every chunk to honour shutdown."""
+    while time.time() < wake_at and not stop["flag"]:
+        remain = wake_at - time.time()
+        time.sleep(min(SLEEP_CHUNK_SECONDS, max(0.1, remain)))
