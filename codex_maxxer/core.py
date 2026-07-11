@@ -74,12 +74,33 @@ def describe_status(status: rl_mod.WindowStatus) -> str:
 def _bootstrap_and_learn(
     codex_home: str, ping_model: Optional[str], bypass_approvals: bool = False
 ) -> Optional[rl_mod.WindowStatus]:
-    """No local record exists yet: send one ping to generate a log entry."""
+    """No local record exists yet: send one ping to generate a log entry.
+
+    If the ping itself is rejected because the window is exhausted, the error
+    message often carries the reset time (e.g. "try again at 6:01 AM"). When no
+    local ``codex.rate_limits`` record can be read, fall back to that parsed
+    time so we still learn when to aim the next ping.
+    """
     logger.info("No local rate-limit record found; sending bootstrap ping to learn reset time.")
-    ping_mod.send_ping(
+    result = ping_mod.send_ping(
         model=ping_model, codex_home=codex_home, bypass_approvals=bypass_approvals
     )
-    return rl_mod.get_primary_status(codex_home)
+    status = rl_mod.get_primary_status(codex_home)
+    if status is not None:
+        return status
+    if result.reset_at:
+        now = int(time.time())
+        return rl_mod.WindowStatus(
+            limit_reached=result.returned_limit_reached,
+            used_percent=100 if result.returned_limit_reached else 0,
+            reset_at=result.reset_at,
+            window_minutes=300,
+            plan_type="unknown",
+            credits={},
+            measured_at=now,
+            source_ts=now,
+        )
+    return None
 
 
 def run_loop(

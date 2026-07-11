@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -28,6 +29,7 @@ class PingResult:
     stderr: str
     returned_limit_reached: bool  # True if Codex still reports the window exhausted
     duration_seconds: float
+    reset_at: Optional[int] = None  # epoch seconds parsed from a "try again at ..." message
 
     @property
     def still_exhausted(self) -> bool:
@@ -54,6 +56,49 @@ def _looks_exhausted(text: str) -> bool:
             "too many requests",
         )
     )
+
+
+_RESET_RE = re.compile(
+    r"try again at\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm))",
+    re.IGNORECASE,
+)
+
+
+def _parse_reset_time(text: str) -> Optional[int]:
+    """Extract a reset timestamp from a 'try again at 6:01 AM' style message.
+
+    The time is local to the machine running codex (the same clock this tool
+    uses), so we parse it with the local timezone.
+    """
+    m = _RESET_RE.search(text)
+    if not m:
+        return None
+    raw = m.group(1).lower().replace(" ", "")
+    try:
+        parsed = time.strptime(raw, "%I:%M%p")
+    except ValueError:
+        try:
+            parsed = time.strptime(raw, "%I%p")
+        except ValueError:
+            return None
+    now = time.localtime()
+    candidate = time.struct_time(
+        (
+            now.tm_year,
+            now.tm_mon,
+            now.tm_mday,
+            parsed.tm_hour,
+            parsed.tm_min,
+            0,
+            now.tm_wday,
+            now.tm_yday,
+            now.tm_isdst,
+        )
+    )
+    epoch = time.mktime(candidate)
+    if epoch <= time.time():
+        epoch += 24 * 60 * 60
+    return int(epoch)
 
 
 def send_ping(
@@ -88,8 +133,13 @@ def send_ping(
         cmd += ["-m", model]
 
     env = dict(os.environ)
-    if codex_home:
+    if codex_home and os.path.isdir(codex_home):
         env["CODEX_HOME"] = codex_home
+    elif codex_home:
+        logger.warning(
+            "CODEX_HOME %s does not exist; not overriding it so codex uses its default home.",
+            codex_home,
+        )
 
     started = time.time()
     logger.info("Sending ping: %s", " ".join(cmd))
@@ -116,21 +166,31 @@ def send_ping(
                 logger.warning("Ping stderr:\n%s", stderr.strip())
             if stdout.strip():
                 logger.warning("Ping stdout:\n%s", stdout.strip())
+        reset_at = _parse_reset_time(stdout + "\n" + stderr)
+        if exhausted and reset_at:
+            logger.info(
+                "Parsed reset time from limit message: %s",
+                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(reset_at)),
+            )
         return PingResult(
             success=success,
             stdout=stdout,
             stderr=stderr,
             returned_limit_reached=exhausted,
             duration_seconds=time.time() - started,
+            reset_at=reset_at,
         )
     except subprocess.TimeoutExpired as e:
         logger.warning("Ping timed out after %.1fs", timeout)
+        stdout = (e.stdout or "") if isinstance(e.stdout, str) else ""
+        stderr = (e.stderr or "") if isinstance(e.stderr, str) else ""
         return PingResult(
             success=False,
-            stdout=(e.stdout or "") if isinstance(e.stdout, str) else "",
-            stderr=(e.stderr or "") if isinstance(e.stderr, str) else "",
-            returned_limit_reached=False,
+            stdout=stdout,
+            stderr=stderr,
+            returned_limit_reached=_looks_exhausted(stdout + stderr),
             duration_seconds=time.time() - started,
+            reset_at=_parse_reset_time(stdout + "\n" + stderr),
         )
     finally:
         try:

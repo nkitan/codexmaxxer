@@ -70,14 +70,39 @@ class WindowStatus:
         }
 
 
+def _candidate_homes(codex_home: str = CODEX_HOME) -> list[str]:
+    """Plausible locations of Codex's home dir, most specific first.
+
+    ``codex_home`` (if it exists) wins, then common defaults across versions
+    and OSes, then the ``CODEX_HOME`` env var if it differs.
+    """
+    homes: list[str] = []
+    if codex_home and os.path.isdir(codex_home):
+        homes.append(codex_home)
+    for h in (
+        os.path.expanduser("~/.config/codex"),
+        os.path.expanduser("~/.codex"),
+        os.path.expanduser("~/Library/Application Support/codex"),
+        os.environ.get("CODEX_HOME", ""),
+    ):
+        if h and h not in homes and os.path.isdir(h):
+            homes.append(h)
+    return homes
+
+
 def _latest_log_db(codex_home: str = CODEX_HOME) -> Optional[str]:
-    """Return the most recently modified logs_*.sqlite in CODEX_HOME."""
-    candidates = sorted(
-        glob(os.path.join(codex_home, "logs_*.sqlite")),
-        key=os.path.getmtime,
-        reverse=True,
-    )
-    return candidates[0] if candidates else None
+    """Return the most recently modified logs_*.sqlite across candidate homes."""
+    best: Optional[tuple[float, str]] = None
+    for home in _candidate_homes(codex_home):
+        matches = glob(os.path.join(home, "logs_*.sqlite"))
+        for path in matches:
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            if best is None or mtime > best[0]:
+                best = (mtime, path)
+    return best[1] if best else None
 
 
 def _extract_json(body: str) -> Optional[str]:

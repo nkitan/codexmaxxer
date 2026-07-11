@@ -24,8 +24,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--ping-model",
-        default=None,
-        help="Model to use for the minimal ping (default: Codex config default).",
+        default="gpt-5.4-mini",
+        help="Model to use for the minimal ping (default: gpt-5.4-mini).",
     )
     p.add_argument(
         "--state-dir",
