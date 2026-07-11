@@ -137,7 +137,30 @@ def run_loop(
 
         status = rl_mod.get_primary_status(codex_home)
         if status is None:
-            status = _bootstrap_and_learn(codex_home, ping_model, bypass_approvals)
+            # The local logs DB has no rate_limits record. This is expected when
+            # a ping is rejected by the usage limit (Codex writes no record in
+            # that case). Reuse a reset time learned from a previous bootstrap
+            # ping instead of re-pinging to re-learn it every cycle.
+            saved_target = state.get("next_target_at")
+            if isinstance(saved_target, int) and saved_target > int(time.time()):
+                status = rl_mod.WindowStatus(
+                    limit_reached=True,
+                    used_percent=0,
+                    reset_at=saved_target,
+                    window_minutes=300,
+                    plan_type="unknown",
+                    credits={},
+                    measured_at=saved_target,
+                    source_ts=saved_target,
+                )
+            else:
+                status = _bootstrap_and_learn(codex_home, ping_model, bypass_approvals)
+                if status is not None:
+                    # Persist the learned reset time so later cycles wait on it
+                    # instead of re-pinging to re-learn it.
+                    state["last_reset_at"] = int(status.reset_at)
+                    state["next_target_at"] = int(status.reset_at)
+                    _save_state(state_path, state)
         if status is None:
             logger.warning("Still cannot determine rate-limit state; retrying in 5 min.")
             _sleep_until(time.time() + 5 * 60, stop)
