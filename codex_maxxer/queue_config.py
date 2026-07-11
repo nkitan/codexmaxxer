@@ -44,10 +44,17 @@ from typing import Optional
 
 @dataclass
 class PromptSpec:
-    """A single prompt turn and an optional per-prompt model override."""
+    """A single prompt turn and optional per-prompt overrides.
+
+    ``model``, ``skills`` and ``goal_mode`` each default to ``None`` meaning
+    "inherit the project-level value"; a non-``None`` value overrides it for
+    just this one turn.
+    """
 
     text: str
     model: Optional[str] = None
+    skills: Optional[list[str]] = None
+    goal_mode: Optional[bool] = None
 
 
 @dataclass
@@ -141,7 +148,15 @@ def _parse_prompt(entry: object, project: str, index: int) -> PromptSpec:
             raise ValueError(
                 f"project '{project}': prompts[{index}] 'model' must be a string"
             )
-        return PromptSpec(text=text, model=model)
+        skills = entry.get("skills")
+        if skills is not None:
+            skills = _as_str_list(skills, f"prompts[{index}].skills", project)
+        goal_mode = entry.get("goal_mode")
+        if goal_mode is not None and not isinstance(goal_mode, bool):
+            raise ValueError(
+                f"project '{project}': prompts[{index}] 'goal_mode' must be a boolean"
+            )
+        return PromptSpec(text=text, model=model, skills=skills, goal_mode=goal_mode)
     raise ValueError(
         f"project '{project}': prompts[{index}] must be a string or a table"
     )

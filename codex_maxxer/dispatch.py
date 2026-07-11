@@ -82,6 +82,8 @@ def dispatch_project(
     for ps in job.prompts:
         text = ps.text
         model = ps.model or job.model
+        skills = ps.skills if ps.skills is not None else job.skills
+        goal_mode = ps.goal_mode if ps.goal_mode is not None else job.goal_mode
         if dry_run:
             logger.info("[dry-run] would run codex in %s: %s", job.cwd, text[:120])
             prompt_results.append(
@@ -101,8 +103,8 @@ def dispatch_project(
                     model=model,
                     timeout=job.timeout_seconds,
                     bypass_approvals=job.bypass_approvals,
-                    goal_mode=job.goal_mode,
-                    skills=job.skills,
+                    goal_mode=goal_mode,
+                    skills=skills,
                     resume=job.resume,
                     extra_args=job.extra_args,
                     sandbox=job.sandbox,

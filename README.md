@@ -150,14 +150,17 @@ codex-maxxer --queue-config ./codex-queue.example.toml
   retried on the next cycle; a project that succeeds is not re-run.
 - **Goal mode & skills.** `goal_mode = true` passes `--enable goals` to Codex;
   `skills` are injected as `@skill` mentions prepended to each prompt.
-- **Per-prompt model.** Any prompt may be a table with a `prompt` (or `text`)
-  field and an optional `model` override that wins over the project/`[defaults]`
-  model for just that turn:
+- **Per-prompt overrides.** Any prompt may be a table with a `prompt` (or
+  `text`) field plus optional `model`, `skills` and `goal_mode` overrides that
+  win over the project/`[defaults]` values for just that turn:
 
   ```toml
   prompts = [
-      "Use the project default model.",
-      { prompt = "Use a cheaper model for this turn.", model = "gpt-5.4-mini" },
+      "Use the project defaults.",
+      { prompt = "Use a cheaper model + a skill for this turn.",
+        model = "gpt-5.4-mini",
+        skills = ["customize-opencode"],
+        goal_mode = true },
   ]
   ```
 - **Resume a session.** Set `resume = "last"` (or a specific session/thread

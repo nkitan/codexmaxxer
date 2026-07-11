@@ -298,6 +298,41 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(specs[2].text, "with text key")
         self.assertIsNone(specs[2].model)
 
+    def test_per_prompt_skills_and_goal_mode(self) -> None:
+        seen: list[tuple[str, object, object]] = []
+
+        def fake(*, prompt, skills, goal_mode, **kwargs):
+            seen.append((prompt, skills, goal_mode))
+            return cr.CodexRunResult(
+                success=True, stdout="", stderr="", returncode=0,
+                duration_seconds=0.0, exhausted=False,
+            )
+
+        cr.run_codex_turn = fake  # type: ignore[assignment]
+        job = qc.ProjectJob(
+            name="p",
+            path=str(Path(self.tmp) / "p"),
+            priority=1,
+            model="gpt-5.4",
+            goal_mode=True,
+            skills=["base"],
+            prompts=[
+                qc.PromptSpec(text="inherit both"),
+                qc.PromptSpec(text="override skills", skills=["only-this"]),
+                qc.PromptSpec(text="toggle goal off", goal_mode=False),
+            ],
+        )
+        Path(job.path).mkdir()
+        d.dispatch_project(job, codex_home=self.codex_home)
+        self.assertEqual(
+            seen,
+            [
+                ("inherit both", ["base"], True),
+                ("override skills", ["only-this"], True),
+                ("toggle goal off", ["base"], False),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
