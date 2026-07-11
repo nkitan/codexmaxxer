@@ -71,7 +71,9 @@ def describe_status(status: rl_mod.WindowStatus) -> str:
     )
 
 
-def _bootstrap_and_learn(codex_home: str, ping_model: Optional[str]) -> Optional[rl_mod.WindowStatus]:
+def _bootstrap_and_learn(
+    codex_home: str, ping_model: Optional[str], bypass_approvals: bool = False
+) -> Optional[rl_mod.WindowStatus]:
     """No local record exists yet: send one ping to generate a log entry."""
     logger.info("No local rate-limit record found; sending bootstrap ping to learn reset time.")
     ping_mod.send_ping(
@@ -114,7 +116,7 @@ def run_loop(
 
         status = rl_mod.get_primary_status(codex_home)
         if status is None:
-            status = _bootstrap_and_learn(codex_home, ping_model)
+            status = _bootstrap_and_learn(codex_home, ping_model, bypass_approvals)
         if status is None:
             logger.warning("Still cannot determine rate-limit state; retrying in 5 min.")
             _sleep_until(time.time() + 5 * 60, stop)
