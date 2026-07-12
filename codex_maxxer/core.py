@@ -38,6 +38,14 @@ STATE_FILE_NAME = "state.json"
 SLEEP_CHUNK_SECONDS = 60
 HEARTBEAT_SECONDS = 30 * 60
 
+# Grace delay after the recorded reset time before pinging, so that an
+# imprecise reset_at (e.g. parsed from "6:01 AM" text with no seconds) never
+# causes us to ping a few seconds too early and still hit the lingering cap.
+POST_RESET_DELAY_SECONDS = 60
+# If the window reset has clearly passed but the ping still fails (still
+# exhausted), retry this many additional times before giving up for the cycle.
+MAX_RESET_RETRIES = 2
+
 
 class _Stop:
     pass
@@ -247,29 +255,74 @@ def run_loop(
 
         now = time.time()
         if target <= now:
-            # Window has reset (or the recorded reset is already past): ping now.
-            logger.info("Reset time reached -> sending ping to (re)start the 5h window.")
-            if dry_run:
-                logger.info("[dry-run] would send ping now; skipping actual request.")
-                new_status = status
-                ping_success = True
-            else:
-                ping_result = ping_mod.send_ping(
-                    model=ping_model,
-                    codex_home=codex_home,
-                    bypass_approvals=bypass_approvals,
-                )
-                new_status = rl_mod.get_primary_status(codex_home) or status
-                ping_success = ping_result.success and not ping_result.still_exhausted
-                if not ping_success:
-                    logger.warning(
-                        "Ping did not confirm a fresh window (still exhausted or errored); "
-                        "skipping queued jobs this cycle."
+            # Window reset time reached. Add a grace delay so that if the
+            # recorded reset_at was imprecise (e.g. parsed from a "6:01 AM" text
+            # message with no seconds), we don't ping dozens of seconds too early
+            # and still hit the lingering usage cap.
+            logger.info(
+                "Reset time reached -> waiting %ds grace before ping.",
+                POST_RESET_DELAY_SECONDS,
+            )
+            _sleep_until(time.time() + POST_RESET_DELAY_SECONDS, stop)
+            if stop["flag"]:
+                break
+
+            # (Re)start the 5h window. If the reset has clearly passed but the
+            # ping still reports the window exhausted, retry a few times.
+            logger.info("Sending ping to (re)start the 5h window.")
+            new_status = status
+            ping_success = False
+            for attempt in range(1 + MAX_RESET_RETRIES):
+                if dry_run:
+                    logger.info(
+                        "[dry-run] would send ping now; skipping actual request."
                     )
+                    new_status = status
+                    ping_success = True
+                else:
+                    ping_result = ping_mod.send_ping(
+                        model=ping_model,
+                        codex_home=codex_home,
+                        bypass_approvals=bypass_approvals,
+                    )
+                    new_status = rl_mod.get_primary_status(codex_home) or status
+                    ping_success = ping_result.success and not ping_result.still_exhausted
+                    if not ping_success:
+                        logger.warning(
+                            "Ping did not confirm a fresh window (still exhausted or "
+                            "errored); attempt %d/%d.",
+                            attempt + 1,
+                            1 + MAX_RESET_RETRIES,
+                        )
+                        if attempt < MAX_RESET_RETRIES:
+                            logger.info(
+                                "Retrying after %ds grace.", POST_RESET_DELAY_SECONDS
+                            )
+                            _sleep_until(time.time() + POST_RESET_DELAY_SECONDS, stop)
+                            if stop["flag"]:
+                                break
+                            continue
+                break
+            if stop["flag"]:
+                break
+
+            if not ping_success:
+                logger.warning(
+                    "Giving up ping for this cycle after %d attempts; "
+                    "skipping queued jobs this cycle. Backing off before retrying.",
+                    1 + MAX_RESET_RETRIES,
+                )
+                state["last_ping_at"] = int(now)
+                state["last_status"] = new_status.to_dict()
+                _save_state(state_path, state)
+                # Don't re-anchor; keep the same (past) target so we retry the
+                # ping after a longer backoff rather than spinning every 60s.
+                _sleep_until(time.time() + 5 * 60, stop)
+                continue
 
             # Only after we have *confirmed* the limit reset and received a
             # successful pong do we release the queued prompts to Codex.
-            if ping_success and queue_config_path:
+            if queue_config_path:
                 _dispatch_queued_jobs(
                     state,
                     state_path,
