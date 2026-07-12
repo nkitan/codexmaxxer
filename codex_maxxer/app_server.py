@@ -358,9 +358,19 @@ class CodexAppServer:
         if approval_policy:
             thread_params["approvalPolicy"] = approval_policy
 
+        thread_id = None
         if resume:
-            thread_id = self._resolve_resume_thread(resume, cwd)
-        else:
+            try:
+                thread_id = self._resolve_resume_thread(resume, cwd)
+            except Exception as exc:
+                logger.warning(
+                    "Could not resolve resume thread %r: %s. Falling back to fresh thread.",
+                    resume,
+                    exc,
+                )
+                resume = None
+
+        if not thread_id:
             thread = self.request("thread/start", thread_params)
             thread_id = thread["thread"]["id"]
 
@@ -376,11 +386,62 @@ class CodexAppServer:
             turn_params["model"] = model
         if effort:
             turn_params["effort"] = effort
+
         if goal_mode:
-            turn_params["collaborationMode"] = "goals"
+            try:
+                self.request(
+                    "thread/goal/set",
+                    {
+                        "threadId": thread_id,
+                        "objective": prompt,
+                        "status": "active",
+                    },
+                )
+            except AppServerError as exc:
+                if "thread not found" in str(exc).lower() and resume:
+                    logger.warning(
+                        "Thread %s not found when setting goal. Falling back to fresh thread.",
+                        thread_id,
+                    )
+                    thread = self.request("thread/start", thread_params)
+                    thread_id = thread["thread"]["id"]
+                    turn_params["threadId"] = thread_id
+                    self.request(
+                        "thread/goal/set",
+                        {
+                            "threadId": thread_id,
+                            "objective": prompt,
+                            "status": "active",
+                        },
+                    )
+                else:
+                    raise
 
         self._turn_text_buf = []
-        start = self.request("turn/start", turn_params)
+        try:
+            start = self.request("turn/start", turn_params)
+        except AppServerError as exc:
+            if "thread not found" in str(exc).lower() and resume:
+                logger.warning(
+                    "Thread %s not found when starting turn. Falling back to fresh thread.",
+                    thread_id,
+                )
+                thread = self.request("thread/start", thread_params)
+                thread_id = thread["thread"]["id"]
+                turn_params["threadId"] = thread_id
+                if goal_mode:
+                    self.request(
+                        "thread/goal/set",
+                        {
+                            "threadId": thread_id,
+                            "objective": prompt,
+                            "status": "active",
+                        },
+                    )
+                start = self.request("turn/start", turn_params)
+            else:
+                raise
+
         turn_id = start["turn"]["id"]
 
         box = {
