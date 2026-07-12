@@ -13,3 +13,4 @@ wheels/
 state.json
 codex_maxxer_*/
 *.log
+tokenmaxxer/
