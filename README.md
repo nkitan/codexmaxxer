@@ -157,10 +157,7 @@ codex-maxxer --queue-config ./codex-queue.example.toml
   ```toml
   prompts = [
       "Use the project defaults.",
-      { prompt = "Use a cheaper model + a skill for this turn.",
-        model = "gpt-5.4-mini",
-        skills = ["customize-opencode"],
-        goal_mode = true },
+      { prompt = "Use a cheaper model + a skill for this turn.", model = "gpt-5.4-mini", skills = ["customize-opencode"], goal_mode = true },
   ]
   ```
 - **Resume a session.** Set `resume = "last"` (or a specific session/thread
