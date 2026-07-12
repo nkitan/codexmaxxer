@@ -94,11 +94,30 @@ def _window_status_from_app_server_result(result: dict) -> Optional[WindowStatus
     if not isinstance(bucket, dict):
         return None
 
-    primary = bucket.get("primary")
-    if not isinstance(primary, dict):
+    p = bucket.get("primary")
+    s = bucket.get("secondary")
+
+    p_ok = isinstance(p, dict) and isinstance(p.get("resetsAt"), int)
+    s_ok = isinstance(s, dict) and isinstance(s.get("resetsAt"), int)
+
+    selected = None
+    if p_ok and s_ok:
+        p_mins = int(p.get("windowDurationMins", 300))
+        s_mins = int(s.get("windowDurationMins", 300))
+        # Prefer the window closest to 5 hours (300 minutes)
+        if abs(p_mins - 300) <= abs(s_mins - 300):
+            selected = p
+        else:
+            selected = s
+    elif p_ok:
+        selected = p
+    elif s_ok:
+        selected = s
+
+    if not selected:
         return None
 
-    reset_at = primary.get("resetsAt")
+    reset_at = selected.get("resetsAt")
     if not isinstance(reset_at, int):
         return None
 
@@ -108,9 +127,9 @@ def _window_status_from_app_server_result(result: dict) -> Optional[WindowStatus
     now = int(time.time())
     return WindowStatus(
         limit_reached=bool(reached),
-        used_percent=int(primary.get("usedPercent", 0)),
+        used_percent=int(selected.get("usedPercent", 0)),
         reset_at=reset_at,
-        window_minutes=int(primary.get("windowDurationMins", 300)),
+        window_minutes=int(selected.get("windowDurationMins", 300)),
         plan_type="unknown",
         credits=result.get("rateLimitResetCredits") or {},
         measured_at=now,

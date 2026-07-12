@@ -217,6 +217,16 @@ def run_loop(
             now = time.time()
             target = int(status.reset_at)
 
+            # If we are subject to a weekly limit but currently active (not exhausted),
+            # fall back to a rolling 5-hour window from the last ping time so we ping
+            # and dispatch the queue every 5 hours instead of waiting a full week.
+            if status.window_minutes > 300 and not status.exhausted:
+                last_ping = state.get("last_ping_at", 0)
+                if last_ping:
+                    target = int(last_ping + 300 * 60)
+                else:
+                    target = int(now)
+
             if status.exhausted:
                 last_exhausted = True
             # When the window is open (limits available), restart the rolling 5h
@@ -229,7 +239,11 @@ def run_loop(
 
             if last_target != target:
                 last_target = target
-                logger.info("Target reset time: %s", describe_status(status))
+                status_desc = describe_status(status)
+                if status.window_minutes > 300 and not status.exhausted:
+                    fallback_when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(target))
+                    status_desc += f" [weekly limit fallback: next ping targeted at {fallback_when} (in {int(target - now)}s)]"
+                logger.info("Target reset time: %s", status_desc)
 
             if target <= now:
                 # Window reset time reached (or we're restarting an open window).

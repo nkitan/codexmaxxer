@@ -334,7 +334,7 @@ class CodexAppServer:
         cwd: Optional[str] = None,
         model: Optional[str] = None,
         sandbox: str = "workspace-write",
-        approval_policy: str = "onRequest",
+        approval_policy: str = "on-request",
         timeout: Optional[float] = None,
         goal_mode: bool = False,
         skills: Optional[list[str]] = None,

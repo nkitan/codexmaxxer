@@ -105,7 +105,7 @@ def dispatch_project(
                     cwd=job.cwd,
                     model=model,
                     sandbox=job.sandbox,
-                    approval_policy="never" if job.bypass_approvals else "onRequest",
+                    approval_policy="never" if job.bypass_approvals else "on-request",
                     timeout=job.timeout_seconds,
                     goal_mode=goal_mode,
                     skills=skills,

@@ -60,7 +60,7 @@ def send_ping(
                 cwd=workdir,
                 model=model,
                 sandbox=DEFAULT_PING_SANDBOX,
-                approval_policy="never" if bypass_approvals else "onRequest",
+                approval_policy="never" if bypass_approvals else "on-request",
                 timeout=timeout,
             )
         finally:
