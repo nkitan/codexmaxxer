@@ -8,10 +8,11 @@ import logging
 import os
 import sys
 
+from . import app_server as app_server_mod
 from . import dispatch as dispatch_mod
 from . import queue_config as qcfg
 from . import rate_limit as rl_mod
-from .core import run_loop
+from .core import CODEX_HOME, run_loop
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -21,7 +22,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--codex-home",
-        default=os.environ.get("CODEX_HOME", rl_mod.CODEX_HOME),
+        default=os.environ.get("CODEX_HOME", CODEX_HOME),
         help="Codex home directory (default: $CODEX_HOME or ~/.config/codex).",
     )
     p.add_argument(
@@ -94,11 +95,23 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.status:
-        status = rl_mod.get_primary_status(args.codex_home)
+        client = app_server_mod.CodexAppServer(codex_home=args.codex_home)
+        try:
+            status = rl_mod.get_primary_status(args.codex_home, client=client)
+        except Exception as exc:  # noqa: BLE001
+            status = None
+            err = str(exc)
+        else:
+            err = None
+        finally:
+            client.close()
         if status is None:
             print(
                 json.dumps(
-                    {"error": "no local rate-limit record found; run a Codex session first"},
+                    {
+                        "error": "could not read rate-limit state from the Codex app-server",
+                        "detail": err,
+                    },
                     indent=2,
                 )
             )
@@ -146,9 +159,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         # --run-queue-once: dispatch every runnable project immediately.
-        results = dispatch_mod.run_queue(
-            cfg.runnable, codex_home=args.codex_home, dry_run=args.dry_run
-        )
+        client = app_server_mod.CodexAppServer(codex_home=args.codex_home)
+        try:
+            results = dispatch_mod.run_queue(
+                cfg.runnable,
+                client=client,
+                codex_home=args.codex_home,
+                dry_run=args.dry_run,
+            )
+        finally:
+            client.close()
         print(dispatch_mod.summarize(results))
         return 0 if all(r.success for r in results if not r.skipped) else 1
 

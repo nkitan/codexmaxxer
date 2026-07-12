@@ -1,19 +1,20 @@
 """Scheduler core for the Codex token-maxxer.
 
 Strategy (token-minimal):
-  1. Learn the current state by reading the LOCAL logs DB (costs 0 tokens).
-     The 5-hour window is ``rate_limits.primary``; we care about
-     ``limit_reached`` and ``reset_at``.
-  2. Aim the next ping at ``reset_at`` -- the moment the window resets. When the
-     window is exhausted it cannot slide, so ``reset_at`` is stable; when it is
-     not exhausted the window may slide as the user works, and we simply follow
-     the latest ``reset_at`` (re-read for free, never by pinging Codex).
-  3. When the clock reaches ``reset_at``, send ONE minimal ping. That single
-     message (re)starts the rolling 5-hour timer -- exactly the desired effect.
-  4. Re-read the log (free) to learn the new ``reset_at`` and repeat.
+   1. Open ONE persistent connection to the Codex app-server. All monitoring is
+      free: ``account/rateLimits/read`` (plus the ``account/rateLimits/updated``
+      push notifications) tell us the current 5-hour window state -- including
+      ``reset_at`` -- without spending any usage.
+   2. Aim the next ping at ``reset_at`` -- the moment the window resets. When the
+      window is exhausted the reset time is stable; when it is open we simply
+      follow the latest ``reset_at`` (re-read for free, never by pinging).
+   3. When the clock reaches ``reset_at`` (or the window is already open at
+      startup / just cleared), send ONE minimal ping. That single message
+      (re)starts the rolling 5-hour timer -- exactly the desired effect.
+   4. Re-read the window state (free) to learn the new ``reset_at`` and repeat.
 
-We never poll Codex with requests just to "check" the limit; every monitoring
-read is a local SQLite query.
+The same app-server connection also runs the queued project prompts, so there
+is a single Codex integration point for both monitoring and execution.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from . import app_server as _as
 from . import dispatch as dispatch_mod
 from . import ping as ping_mod
 from . import queue_config as qcfg
@@ -38,9 +40,11 @@ STATE_FILE_NAME = "state.json"
 SLEEP_CHUNK_SECONDS = 60
 HEARTBEAT_SECONDS = 30 * 60
 
+CODEX_HOME = os.environ.get("CODEX_HOME", os.path.expanduser("~/.config/codex"))
+
 # Grace delay after the recorded reset time before pinging, so that an
-# imprecise reset_at (e.g. parsed from "6:01 AM" text with no seconds) never
-# causes us to ping a few seconds too early and still hit the lingering cap.
+# imprecise reset_at never causes us to ping a few seconds too early and still
+# hit the lingering cap.
 POST_RESET_DELAY_SECONDS = 60
 # If the window reset has clearly passed but the ping still fails (still
 # exhausted), retry this many additional times before giving up for the cycle.
@@ -80,53 +84,23 @@ def describe_status(status: rl_mod.WindowStatus) -> str:
     )
 
 
-def _bootstrap_and_learn(
-    codex_home: str, ping_model: Optional[str], bypass_approvals: bool = False
-) -> Optional[rl_mod.WindowStatus]:
-    """No local record exists yet: send one ping to generate a log entry.
-
-    If the ping itself is rejected because the window is exhausted, the error
-    message often carries the reset time (e.g. "try again at 6:01 AM"). When no
-    local ``codex.rate_limits`` record can be read, fall back to that parsed
-    time so we still learn when to aim the next ping.
-    """
-    logger.info("No local rate-limit record found; sending bootstrap ping to learn reset time.")
-    result = ping_mod.send_ping(
-        model=ping_model, codex_home=codex_home, bypass_approvals=bypass_approvals
-    )
-    status = rl_mod.get_primary_status(codex_home)
-    if status is not None:
-        return status
-    if result.reset_at:
-        now = int(time.time())
-        return rl_mod.WindowStatus(
-            limit_reached=result.returned_limit_reached,
-            used_percent=100 if result.returned_limit_reached else 0,
-            reset_at=result.reset_at,
-            window_minutes=300,
-            plan_type="unknown",
-            credits={},
-            measured_at=now,
-            source_ts=now,
-        )
-    return None
-
-
 def _dispatch_queued_jobs(
     state: dict,
     state_path: Path,
     *,
     queue_config_path: str,
     codex_home: str,
+    client: _as.CodexAppServer,
     dry_run: bool,
     cycle_key: int,
 ) -> None:
     """Release queued project prompts after a confirmed window reset.
 
-    Projects are run in priority order. Completion is tracked per *reset cycle*
-    (keyed by the reset epoch we pinged) so that a project is only dispatched
-    once per fresh window; failed projects are retried on the next cycle.
-    In ``dry_run`` mode the queue is exercised but completion is never persisted.
+    Projects are run in priority order through the shared app-server connection.
+    Completion is tracked per *reset cycle* (keyed by the reset epoch we pinged)
+    so that a project is only dispatched once per fresh window; failed projects
+    are retried on the next cycle. In ``dry_run`` mode the queue is exercised but
+    completion is never persisted.
     """
     try:
         cfg = qcfg.load_queue_config(queue_config_path)
@@ -161,7 +135,7 @@ def _dispatch_queued_jobs(
         dry_run,
     )
     results = dispatch_mod.run_queue(
-        to_run, codex_home=codex_home, dry_run=dry_run
+        to_run, client=client, codex_home=codex_home, dry_run=dry_run
     )
 
     for r in results:
@@ -184,7 +158,7 @@ def _dispatch_queued_jobs(
 
 
 def run_loop(
-    codex_home: str = rl_mod.CODEX_HOME,
+    codex_home: str = CODEX_HOME,
     ping_model: Optional[str] = None,
     state_dir: Optional[str] = None,
     max_cycles: Optional[int] = None,
@@ -208,149 +182,167 @@ def run_loop(
     cycles = 0
     last_heartbeat = time.time()
     last_target: Optional[int] = None
+    # Tracks whether the previous observation was exhausted, so we only fire an
+    # immediate "restart" ping once when the window becomes available (startup,
+    # or right after the limit clears) rather than on every loop while it stays open.
+    last_exhausted: Optional[bool] = None
 
-    logger.info("Codex token-maxxer started (codex_home=%s, dry_run=%s)", codex_home, dry_run)
+    logger.info(
+        "Codex token-maxxer started (codex_home=%s, dry_run=%s)", codex_home, dry_run
+    )
 
-    while not stop["flag"]:
-        if max_cycles is not None and cycles >= max_cycles:
-            logger.info("Reached max_cycles=%s; stopping.", max_cycles)
-            break
-
-        status = rl_mod.get_primary_status(codex_home)
-        if status is None:
-            # The local logs DB has no rate_limits record. This is expected when
-            # a ping is rejected by the usage limit (Codex writes no record in
-            # that case). Reuse a reset time learned from a previous bootstrap
-            # ping instead of re-pinging to re-learn it every cycle.
-            saved_target = state.get("next_target_at")
-            if isinstance(saved_target, int) and saved_target > int(time.time()):
-                status = rl_mod.WindowStatus(
-                    limit_reached=True,
-                    used_percent=0,
-                    reset_at=saved_target,
-                    window_minutes=300,
-                    plan_type="unknown",
-                    credits={},
-                    measured_at=saved_target,
-                    source_ts=saved_target,
-                )
-            else:
-                status = _bootstrap_and_learn(codex_home, ping_model, bypass_approvals)
-                if status is not None:
-                    # Persist the learned reset time so later cycles wait on it
-                    # instead of re-pinging to re-learn it.
-                    state["last_reset_at"] = int(status.reset_at)
-                    state["next_target_at"] = int(status.reset_at)
-                    _save_state(state_path, state)
-        if status is None:
-            logger.warning("Still cannot determine rate-limit state; retrying in 5 min.")
-            _sleep_until(time.time() + 5 * 60, stop)
-            continue
-
-        target = int(status.reset_at)
-
-        if last_target != target:
-            last_target = target
-            logger.info("Target reset time: %s", describe_status(status))
-
-        now = time.time()
-        if target <= now:
-            # Window reset time reached. Add a grace delay so that if the
-            # recorded reset_at was imprecise (e.g. parsed from a "6:01 AM" text
-            # message with no seconds), we don't ping dozens of seconds too early
-            # and still hit the lingering usage cap.
-            logger.info(
-                "Reset time reached -> waiting %ds grace before ping.",
-                POST_RESET_DELAY_SECONDS,
-            )
-            _sleep_until(time.time() + POST_RESET_DELAY_SECONDS, stop)
-            if stop["flag"]:
+    client = _as.CodexAppServer(codex_home=codex_home)
+    try:
+        while not stop["flag"]:
+            if max_cycles is not None and cycles >= max_cycles:
+                logger.info("Reached max_cycles=%s; stopping.", max_cycles)
                 break
 
-            # (Re)start the 5h window. If the reset has clearly passed but the
-            # ping still reports the window exhausted, retry a few times.
-            logger.info("Sending ping to (re)start the 5h window.")
-            new_status = status
-            ping_success = False
-            for attempt in range(1 + MAX_RESET_RETRIES):
-                if dry_run:
-                    logger.info(
-                        "[dry-run] would send ping now; skipping actual request."
-                    )
-                    new_status = status
-                    ping_success = True
-                else:
-                    ping_result = ping_mod.send_ping(
-                        model=ping_model,
-                        codex_home=codex_home,
-                        bypass_approvals=bypass_approvals,
-                    )
-                    new_status = rl_mod.get_primary_status(codex_home) or status
-                    ping_success = ping_result.success and not ping_result.still_exhausted
-                    if not ping_success:
-                        logger.warning(
-                            "Ping did not confirm a fresh window (still exhausted or "
-                            "errored); attempt %d/%d.",
-                            attempt + 1,
-                            1 + MAX_RESET_RETRIES,
-                        )
-                        if attempt < MAX_RESET_RETRIES:
-                            logger.info(
-                                "Retrying after %ds grace.", POST_RESET_DELAY_SECONDS
-                            )
-                            _sleep_until(time.time() + POST_RESET_DELAY_SECONDS, stop)
-                            if stop["flag"]:
-                                break
-                            continue
-                break
-            if stop["flag"]:
-                break
+            try:
+                status = rl_mod.get_primary_status(codex_home, client=client)
+            except Exception as exc:  # noqa: BLE001 - app-server is the only source
+                logger.warning("Rate-limit read failed (%s); retrying shortly.", exc)
+                status = None
 
-            if not ping_success:
+            if status is None:
+                # The app-server is the single source of truth; there is no local
+                # log fallback. If it is temporarily unavailable we just wait and
+                # retry rather than re-pinging to "learn" the reset time.
                 logger.warning(
-                    "Giving up ping for this cycle after %d attempts; "
-                    "skipping queued jobs this cycle. Backing off before retrying.",
-                    1 + MAX_RESET_RETRIES,
+                    "Rate-limit state unknown (app-server unavailable); retrying in 30s."
                 )
-                state["last_ping_at"] = int(now)
-                state["last_status"] = new_status.to_dict()
-                _save_state(state_path, state)
-                # Don't re-anchor; keep the same (past) target so we retry the
-                # ping after a longer backoff rather than spinning every 60s.
-                _sleep_until(time.time() + 5 * 60, stop)
+                _sleep_until(time.time() + 30, stop)
                 continue
 
-            # Only after we have *confirmed* the limit reset and received a
-            # successful pong do we release the queued prompts to Codex.
-            if queue_config_path:
-                _dispatch_queued_jobs(
-                    state,
-                    state_path,
-                    queue_config_path=queue_config_path,
-                    codex_home=codex_home,
-                    dry_run=dry_run,
-                    cycle_key=int(target),
+            now = time.time()
+            target = int(status.reset_at)
+
+            if status.exhausted:
+                last_exhausted = True
+            # When the window is open (limits available), restart the rolling 5h
+            # timer by pinging now -- but only on the first open observation of a
+            # window (startup, or right after the limit cleared). Once restarted,
+            # the re-anchored reset_at is in the future, so the normal wait path
+            # takes over and we don't ping again until that window resets.
+            if (not status.exhausted) and last_exhausted is not False:
+                target = int(now)
+
+            if last_target != target:
+                last_target = target
+                logger.info("Target reset time: %s", describe_status(status))
+
+            if target <= now:
+                # Window reset time reached (or we're restarting an open window).
+                # Add a grace delay only when coming off an exhausted state, so an
+                # imprecise reset_at doesn't ping seconds too early and still hit
+                # the lingering cap.
+                grace = 0 if not status.exhausted else POST_RESET_DELAY_SECONDS
+                logger.info(
+                    "Reset time reached -> waiting %ds grace before ping.", grace
                 )
+                _sleep_until(time.time() + grace, stop)
+                if stop["flag"]:
+                    break
 
-            state["last_ping_at"] = int(now)
-            state["last_reset_at"] = int(new_status.reset_at)
-            state["next_target_at"] = int(new_status.reset_at)
-            state["cycle_count"] = state.get("cycle_count", 0) + 1
-            state["last_status"] = new_status.to_dict()
-            _save_state(state_path, state)
-            cycles += 1
-            last_target = None  # force re-log after re-anchor
-            # Small pause so we don't instantly re-ping if reset_at is still past.
-            _sleep_until(time.time() + SLEEP_CHUNK_SECONDS, stop)
-            continue
+                # (Re)start the 5h window. If the reset has clearly passed but the
+                # ping still reports the window exhausted, retry a few times.
+                logger.info("Sending ping to (re)start the 5h window.")
+                new_status = status
+                ping_success = False
+                for attempt in range(1 + MAX_RESET_RETRIES):
+                    if dry_run:
+                        logger.info(
+                            "[dry-run] would send ping now; skipping actual request."
+                        )
+                        new_status = status
+                        ping_success = True
+                    else:
+                        ping_result = ping_mod.send_ping(
+                            model=ping_model,
+                            codex_home=codex_home,
+                            bypass_approvals=bypass_approvals,
+                            client=client,
+                        )
+                        new_status = (
+                            rl_mod.get_primary_status(codex_home, client=client) or status
+                        )
+                        ping_success = ping_result.success and not ping_result.still_exhausted
+                        if not ping_success:
+                            logger.warning(
+                                "Ping did not confirm a fresh window (still exhausted or "
+                                "errored); attempt %d/%d.",
+                                attempt + 1,
+                                1 + MAX_RESET_RETRIES,
+                            )
+                            if attempt < MAX_RESET_RETRIES:
+                                logger.info(
+                                    "Retrying after %ds grace.", POST_RESET_DELAY_SECONDS
+                                )
+                                _sleep_until(time.time() + POST_RESET_DELAY_SECONDS, stop)
+                                if stop["flag"]:
+                                    break
+                                continue
+                    break
+                if stop["flag"]:
+                    break
 
-        # Wait for the target, re-reading the (free) local log each chunk so a
-        # user-driven sliding window is followed without ever pinging to check.
-        wake_at = min(target, now + SLEEP_CHUNK_SECONDS)
-        _sleep_until(wake_at, stop)
-        if time.time() - last_heartbeat >= HEARTBEAT_SECONDS:
-            logger.info("Heartbeat: %s", describe_status(status))
-            last_heartbeat = time.time()
+                last_exhausted = False
+
+                if not ping_success:
+                    logger.warning(
+                        "Giving up ping for this cycle after %d attempts; "
+                        "skipping queued jobs this cycle. Backing off before retrying.",
+                        1 + MAX_RESET_RETRIES,
+                    )
+                    state["last_ping_at"] = int(now)
+                    state["last_status"] = new_status.to_dict()
+                    _save_state(state_path, state)
+                    # Don't re-anchor; keep the same (past) target so we retry the
+                    # ping after a longer backoff rather than spinning every 60s.
+                    _sleep_until(time.time() + 5 * 60, stop)
+                    continue
+
+                # Only after we have *confirmed* the limit reset and received a
+                # successful pong do we release the queued prompts to Codex.
+                if queue_config_path:
+                    _dispatch_queued_jobs(
+                        state,
+                        state_path,
+                        queue_config_path=queue_config_path,
+                        codex_home=codex_home,
+                        client=client,
+                        dry_run=dry_run,
+                        cycle_key=int(target),
+                    )
+
+                state["last_ping_at"] = int(now)
+                state["last_reset_at"] = int(new_status.reset_at)
+                state["next_target_at"] = int(new_status.reset_at)
+                state["cycle_count"] = state.get("cycle_count", 0) + 1
+                state["last_status"] = new_status.to_dict()
+                _save_state(state_path, state)
+                cycles += 1
+                last_target = None  # force re-log after re-anchor
+                # Small pause so we don't instantly re-ping if reset_at is still past.
+                _sleep_until(time.time() + SLEEP_CHUNK_SECONDS, stop)
+                continue
+
+            # Wait for the target, re-reading the (free) window state each chunk so
+            # a user-driven sliding window is followed without ever pinging to check.
+            wake_at = min(target, now + SLEEP_CHUNK_SECONDS)
+            _sleep_until(wake_at, stop)
+            if time.time() - last_heartbeat >= HEARTBEAT_SECONDS:
+                # Re-read so the heartbeat reflects the latest push-updated state.
+                try:
+                    hb = rl_mod.get_primary_status(codex_home, client=client)
+                except Exception:  # noqa: BLE001
+                    hb = status
+                if hb is not None:
+                    status = hb
+                logger.info("Heartbeat: %s", describe_status(status))
+                last_heartbeat = time.time()
+    finally:
+        client.close()
 
     logger.info("Codex token-maxxer stopped.")
 

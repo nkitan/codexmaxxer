@@ -5,18 +5,21 @@ runs each project against Codex *sequentially* and in priority order, never
 aborting the remaining queue when one project fails. Each prompt within a
 project is itself run as its own Codex turn, retried up to ``max_retries`` times.
 
-All Codex interaction is funnelled through :mod:`codex_maxxer.codex_run`, so
-this module contains no subprocess logic of its own.
+All Codex interaction is funnelled through a persistent :class:`CodexAppServer`
+connection (passed in by the caller), so this module contains no subprocess
+logic of its own.
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Optional, Sequence
+from typing import TYPE_CHECKING, Optional, Sequence
 
-from . import codex_run as cr
 from .queue_config import ProjectJob
+
+if TYPE_CHECKING:
+    from . import app_server as _as
 
 logger = logging.getLogger("codex_maxxer.dispatch")
 
@@ -50,7 +53,8 @@ class ProjectResult:
 def dispatch_project(
     job: ProjectJob,
     *,
-    codex_home: str,
+    client: "_as.CodexAppServer",
+    codex_home: str = "",
     dry_run: bool = False,
 ) -> ProjectResult:
     """Run every prompt of ``job`` in order; return a structured result."""
@@ -96,25 +100,22 @@ def dispatch_project(
         for attempt in range(1, job.max_retries + 2):
             total_attempts += 1
             try:
-                res = cr.run_codex_turn(
-                    prompt=text,
+                res = client.run_turn(
+                    text,
                     cwd=job.cwd,
-                    codex_home=codex_home,
                     model=model,
+                    sandbox=job.sandbox,
+                    approval_policy="never" if job.bypass_approvals else "onRequest",
                     timeout=job.timeout_seconds,
-                    bypass_approvals=job.bypass_approvals,
                     goal_mode=goal_mode,
                     skills=skills,
                     resume=job.resume,
-                    extra_args=job.extra_args,
-                    sandbox=job.sandbox,
-                    ephemeral=False,
                 )
             except Exception as exc:  # noqa: BLE001 - keep the queue alive
                 last_err = f"{type(exc).__name__}: {exc}"
                 logger.exception("Project '%s' prompt crashed: %s", job.name, exc)
             else:
-                last_err = res.stderr.strip() or None
+                last_err = res.error
                 if res.success:
                     prompt_ok = True
                     logger.info(
@@ -137,7 +138,7 @@ def dispatch_project(
                     job.name,
                     attempt,
                     job.max_retries + 1,
-                    (res.stderr or res.stdout).strip()[:200],
+                    (res.error or "").strip()[:200],
                 )
             if attempt <= job.max_retries:
                 logger.info("Retrying project '%s' prompt (attempt %d)", job.name, attempt + 1)
@@ -173,7 +174,8 @@ def dispatch_project(
 def run_queue(
     projects: Sequence[ProjectJob],
     *,
-    codex_home: str,
+    client: "_as.CodexAppServer",
+    codex_home: str = "",
     dry_run: bool = False,
     only: Optional[set[str]] = None,
 ) -> list[ProjectResult]:
@@ -188,7 +190,9 @@ def run_queue(
         if only is not None and job.name not in only:
             logger.debug("Skipping already-completed project '%s'", job.name)
             continue
-        results.append(dispatch_project(job, codex_home=codex_home, dry_run=dry_run))
+        results.append(
+            dispatch_project(job, client=client, codex_home=codex_home, dry_run=dry_run)
+        )
     return results
 
 

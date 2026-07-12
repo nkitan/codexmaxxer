@@ -16,6 +16,81 @@ from codex_maxxer import dispatch as d
 from codex_maxxer import queue_config as qc
 
 
+class _FakeTurn:
+    """Minimal stand-in for ``app_server.TurnResult``."""
+
+    def __init__(
+        self,
+        success=True,
+        exhausted=False,
+        stdout="",
+        stderr="",
+        returncode=0,
+        interrupted=False,
+        duration_seconds=0.0,
+    ) -> None:
+        self.success = success
+        self.exhausted = exhausted
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = returncode
+        self.interrupted = interrupted
+        self.duration_seconds = duration_seconds
+        self.error: str | None = None
+
+
+class _FakeClient:
+    """Stand-in for ``app_server.CodexAppServer`` whose ``run_turn`` is scriptable."""
+
+    def __init__(self, respond=None) -> None:
+        self.calls: list[dict] = []
+        self.respond = respond or (lambda **_kw: _FakeTurn())
+
+    def run_turn(
+        self,
+        prompt,
+        *,
+        cwd=None,
+        model=None,
+        sandbox=None,
+        approval_policy=None,
+        timeout=None,
+        goal_mode=None,
+        json_schema=None,
+        resume=None,
+        skills=None,
+    ) -> _FakeTurn:
+        self.calls.append(
+            {
+                "prompt": prompt,
+                "cwd": cwd,
+                "model": model,
+                "sandbox": sandbox,
+                "approval_policy": approval_policy,
+                "timeout": timeout,
+                "goal_mode": goal_mode,
+                "json_schema": json_schema,
+                "resume": resume,
+                "skills": skills,
+            }
+        )
+        return self.respond(
+            prompt=prompt,
+            cwd=cwd,
+            model=model,
+            sandbox=sandbox,
+            approval_policy=approval_policy,
+            timeout=timeout,
+            goal_mode=goal_mode,
+            json_schema=json_schema,
+            resume=resume,
+            skills=skills,
+        )
+
+    def close(self) -> None:  # pragma: no cover - not exercised here
+        pass
+
+
 TOML = """
 [defaults]
 model = "gpt-5.4"
@@ -187,43 +262,29 @@ class DispatchTests(unittest.TestCase):
         )
 
     def test_dry_run_does_not_call_codex(self) -> None:
-        called = {"n": 0}
-
-        def fake(*args, **kwargs):  # pragma: no cover - should not be called
-            called["n"] += 1
-            raise AssertionError("codex should not run in dry-run")
-
-        cr.run_codex_turn = fake  # type: ignore[assignment]
+        client = _FakeClient()
         results = d.run_queue(
-            [self._job("a", ["x"])], codex_home=self.codex_home, dry_run=True
+            [self._job("a", ["x"])], client=client, codex_home=self.codex_home, dry_run=True
         )
-        self.assertEqual(called["n"], 0)
+        self.assertEqual(client.calls, [])
         self.assertTrue(results[0].success)
 
     def test_ordering_preserved_and_failures_isolated(self) -> None:
-        order: list[str] = []
+        def respond(**kw):
+            ok = not kw["prompt"].startswith("FAIL")
+            return _FakeTurn(success=ok, stderr="" if ok else "boom")
 
-        def fake(*, prompt, cwd, **kwargs):
-            order.append(prompt)
-            ok = not prompt.startswith("FAIL")
-            return cr.CodexRunResult(
-                success=ok,
-                stdout="",
-                stderr="" if ok else "boom",
-                returncode=0 if ok else 1,
-                duration_seconds=0.0,
-                exhausted=False,
-            )
-
-        cr.run_codex_turn = fake  # type: ignore[assignment]
+        client = _FakeClient(respond)
         jobs = [
             self._job("first", ["hello"]),
             self._job("second", ["FAIL me"]),
             self._job("third", ["world"]),
         ]
-        results = d.run_queue(jobs, codex_home=self.codex_home, dry_run=False)
+        results = d.run_queue(jobs, client=client, codex_home=self.codex_home, dry_run=False)
         # All prompts attempted in order (including the failing one).
-        self.assertEqual(order, ["hello", "FAIL me", "world"])
+        self.assertEqual(
+            [c["prompt"] for c in client.calls], ["hello", "FAIL me", "world"]
+        )
         # Failure of one project does not stop the others.
         by_name = {r.name: r for r in results}
         self.assertTrue(by_name["first"].success)
@@ -231,35 +292,26 @@ class DispatchTests(unittest.TestCase):
         self.assertTrue(by_name["third"].success)
 
     def test_only_filter_skips_completed(self) -> None:
-        cr.run_codex_turn = lambda *a, **k: cr.CodexRunResult(  # type: ignore[assignment]
-            success=True, stdout="", stderr="", returncode=0, duration_seconds=0.0, exhausted=False
-        )
+        client = _FakeClient()
         jobs = [self._job("a", ["x"]), self._job("b", ["y"])]
         results = d.run_queue(
-            jobs, codex_home=self.codex_home, dry_run=False, only={"b"}
+            jobs, client=client, codex_home=self.codex_home, dry_run=False, only={"b"}
         )
         self.assertEqual([r.name for r in results], ["b"])
 
     def test_unrunnable_project_is_skipped(self) -> None:
-        cr.run_codex_turn = lambda *a, **k: (_ for _ in ()).throw(  # type: ignore[assignment]
-            AssertionError("should not run")
-        )
+        client = _FakeClient()
         job = self._job("missing", ["x"], path_exists=False)
-        res = d.dispatch_project(job, codex_home=self.codex_home)
+        res = d.dispatch_project(job, client=client, codex_home=self.codex_home)
         self.assertTrue(res.skipped)
         self.assertFalse(res.success)
+        self.assertEqual(client.calls, [])
 
     def test_per_prompt_model_override(self) -> None:
         seen: list[tuple[str, object]] = []
-
-        def fake(*, prompt, model, **kwargs):
-            seen.append((prompt, model))
-            return cr.CodexRunResult(
-                success=True, stdout="", stderr="", returncode=0,
-                duration_seconds=0.0, exhausted=False,
-            )
-
-        cr.run_codex_turn = fake  # type: ignore[assignment]
+        client = _FakeClient(
+            lambda **kw: seen.append((kw["prompt"], kw["model"])) or _FakeTurn()
+        )
         job = qc.ProjectJob(
             name="p",
             path=str(Path(self.tmp) / "p"),
@@ -271,7 +323,7 @@ class DispatchTests(unittest.TestCase):
             ],
         )
         Path(job.path).mkdir()
-        d.dispatch_project(job, codex_home=self.codex_home)
+        d.dispatch_project(job, client=client, codex_home=self.codex_home)
         self.assertEqual(
             seen, [("default model", "gpt-5.4"), ("mini model", "gpt-5.4-mini")]
         )
@@ -300,15 +352,10 @@ class DispatchTests(unittest.TestCase):
 
     def test_per_prompt_skills_and_goal_mode(self) -> None:
         seen: list[tuple[str, object, object]] = []
-
-        def fake(*, prompt, skills, goal_mode, **kwargs):
-            seen.append((prompt, skills, goal_mode))
-            return cr.CodexRunResult(
-                success=True, stdout="", stderr="", returncode=0,
-                duration_seconds=0.0, exhausted=False,
-            )
-
-        cr.run_codex_turn = fake  # type: ignore[assignment]
+        client = _FakeClient(
+            lambda **kw: seen.append((kw["prompt"], kw["skills"], kw["goal_mode"]))
+            or _FakeTurn()
+        )
         job = qc.ProjectJob(
             name="p",
             path=str(Path(self.tmp) / "p"),
@@ -323,7 +370,7 @@ class DispatchTests(unittest.TestCase):
             ],
         )
         Path(job.path).mkdir()
-        d.dispatch_project(job, codex_home=self.codex_home)
+        d.dispatch_project(job, client=client, codex_home=self.codex_home)
         self.assertEqual(
             seen,
             [
