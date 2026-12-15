@@ -11,32 +11,41 @@ Codex's rolling usage cap is a 5‑hour window (`rate_limits.primary`,
 minimal request at the moment it arrives, which restarts the rolling timer —
 keeping the window maximally available with minimal token spend.
 
-The trick: it learns the reset time by reading Codex's **local** logs database
-(SQLite). That read costs **zero tokens** and makes **no network request**. The
-only token‑costing action is the deliberate ping itself.
+The trick: it learns the reset time from the **live Codex app-server**
+(`codex app-server`, stdio JSON-RPC) it keeps connected. Reading
+`account/rateLimits/read` (plus `account/rateLimits/updated` push
+notifications) costs **zero tokens**. The only token‑costing action is the
+deliberate ping itself. (Older versions scraped Codex's local
+`logs_*.sqlite`; Codex v0.144+ no longer persists rate-limit records there,
+so that path is gone — the app-server is the single source of truth.)
 
 ## How it works
 
-1. **Learn (free).** Read the local `logs_*.sqlite` for the freshest
-   `codex.rate_limits.primary` record. We care about `limit_reached` and
-   `reset_at`.
-2. **Aim.** Target the next ping at `reset_at`. If you keep using Codex, the
-   window slides; we just re‑read the (free) local log and follow the latest
-   `reset_at`.
+1. **Learn (free).** One persistent `codex app-server` connection reports the
+   primary window's `limit_reached`, `used_percent` and `reset_at` via
+   `account/rateLimits/read`, kept current by `account/rateLimits/updated`
+   notifications. We care about `limit_reached` and `reset_at`.
+2. **Aim.** Target the next ping at `reset_at` (plus a 60s grace delay). If
+   you keep using Codex, the window slides; the app-server just reports the
+   latest `reset_at` for free and we follow it.
 3. **Ping (one token‑costing turn).** When the clock reaches `reset_at`, send a
-   single tiny message (`Reply with exactly the single word: pong.`). That
-   (re)starts the 5‑hour timer.
-4. **Repeat.** Re‑read the log to learn the new `reset_at` and loop.
+   single tiny message (`Reply with exactly the single word: pong.`) as a
+   turn on that same app-server connection. That (re)starts the 5‑hour timer.
+4. **Repeat.** Re‑read the window state (free) to learn the new `reset_at`
+   and loop.
 
-Monitoring is always a local SQLite query — this tool never polls Codex just to
-"check" the limit.
+Monitoring never spends tokens: it is the app-server's free rate-limit read,
+never a ping sent just to "check" the limit. If the app-server is
+temporarily unavailable the loop waits and retries rather than guessing.
 
 ## Requirements
 
 - Python **>= 3.13**
-- The [`codex`](https://github.com/openai/codex) CLI on your `PATH`
-- A Codex home directory with a `logs_*.sqlite` (default: `~/.config/codex`, or
-  `$CODEX_HOME`)
+- The [`codex`](https://github.com/openai/codex) CLI on your `PATH`, recent
+  enough to provide `codex app-server` with `account/rateLimits/read`
+  (Codex v0.144+; older versions that only wrote `logs_*.sqlite` are not
+  supported any more)
+- A Codex home directory (default: `~/.config/codex`, or `$CODEX_HOME`)
 
 ## Installation
 
@@ -84,22 +93,24 @@ codex-maxxer --codex-home ~/.config/codex --ping-model gpt-5.4-mini
 | `--once` | Run a single cycle then exit. |
 | `--max-cycles` | Stop after this many pings (default: run forever). |
 | `--dry-run` | Do everything except actually send the ping. |
-| `--bypass-approvals` | Pass `--dangerously-bypass-approvals-and-sandbox` to the ping (for unattended runs). |
+| `--bypass-approvals` | Run the ping turn with approval policy `never` (for unattended runs). |
 | `--queue-config <file>` | TOML file of projects/prompts to run after each successful ping. |
 | `--validate-queue` | Validate the queue config and print the resolved plan, then exit. |
 | `--run-queue-once` | Run the queued projects once, immediately, then exit. |
 | `-v`, `--verbose` | Enable debug logging. |
 
-> **Note on `--bypass-approvals`:** it disables Codex's approval/sandbox prompts
-> so the tool can run unattended. Only use it where you fully trust the prompt —
-> by design the ping prompt is fixed and trivial.
+> **Note on `--bypass-approvals`:** it sets the ping turn's approval policy to
+> `never` so the tool can run unattended (the ping keeps its read-only
+> sandbox). Only use it where you fully trust the prompt — by design the ping
+> prompt is fixed and trivial.
 
 ## Queued multi-project prompts
 
 `codex-maxxer` can also drive real work for you. After it has **confirmed that
-the usage window reset** (by reading the local logs) **and** received a
-**successful `pong`**, it releases a queue of prompts to Codex — one project at
-a time, in priority order, with each prompt sent as its own Codex turn.
+the usage window reset** (via the app-server's rate-limit state) **and**
+received a **successful `pong`**, it releases a queue of prompts to Codex — one
+project at a time, in priority order, with each prompt sent as its own Codex
+turn on the same app-server connection.
 
 Define the queue in a simple TOML file (see
 [`codex-queue.example.toml`](./codex-queue.example.toml)):
@@ -213,11 +224,13 @@ small single‑board machines.
 codex_maxxer/
     __main__.py     # CLI entrypoint / argument parsing
     core.py         # scheduling loop (learn → aim → ping → repeat)
-    rate_limit.py   # read window status from the local Codex logs DB
-    ping.py         # send the single minimal "pong" turn
-    codex_run.py    # low-level, reusable codex exec runner (shared by ping + jobs)
+    app_server.py   # persistent `codex app-server` JSON-RPC client (rate limits + turns)
+    rate_limit.py   # window status from the app-server (account/rateLimits/*)
+    ping.py         # send the single minimal "pong" turn via the app-server
+    dispatch.py     # priority-ordered, fault-tolerant job runner (via app-server)
     queue_config.py # parse/validate the TOML project-prompt queue
-    dispatch.py     # priority-ordered, fault-tolerant job runner
+    codex_run.py    # legacy direct `codex exec` runner + command builder;
+                    # not used by the current loop (kept, with tests, for reference)
 deploy/             # systemd unit, logrotate, and deploy helper
 ```
 

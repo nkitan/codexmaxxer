@@ -59,7 +59,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--bypass-approvals",
         action="store_true",
-        help="Pass --dangerously-bypass-approvals-and-sandbox to the ping (use for unattended runs).",
+        help="Run the ping turn with approval policy 'never' (use for unattended runs).",
     )
     p.add_argument(
         "-v",
